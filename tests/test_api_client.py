@@ -557,27 +557,22 @@ async def test_user_mode_endpoints_use_shared_paged_normalization(monkeypatch):
 
     like_data = await client.get_user_like("sec-1", max_cursor=0, count=20)
     mix_data = await client.get_user_mix("sec-1", max_cursor=0, count=20)
-    music_data = await client.get_user_music("sec-1", max_cursor=0, count=20)
 
     assert [path for path, _params in called_requests] == [
         "/aweme/v1/web/aweme/favorite/",
         "/aweme/v1/web/mix/list/",
         # 合集的第二个来源，见 get_user_mix 的文档串。
         "/aweme/v1/web/series/list/",
-        "/aweme/v1/web/music/list/",
     ]
     mix_params = called_requests[1][1]
-    music_params = called_requests[3][1]
     for forbidden_key in (
         "show_live_replay_strategy",
         "need_time_list",
         "time_list_query",
     ):
         assert forbidden_key not in mix_params
-        assert forbidden_key not in music_params
     assert like_data["items"] == []
     assert mix_data["items"] == []
-    assert music_data["items"] == []
 
 
 @pytest.mark.asyncio
@@ -981,7 +976,6 @@ _GATED_CALLS = [
     ("get_user_post", ("sec-1",), "/aweme/v1/web/aweme/post/", "GET"),
     ("get_user_mix", ("sec-1",), "/aweme/v1/web/mix/list/", "GET"),
     ("get_user_series", ("sec-1",), "/aweme/v1/web/series/list/", "GET"),
-    ("get_user_music", ("sec-1",), "/aweme/v1/web/music/list/", "GET"),
     ("get_mix_detail", ("mix-1",), "/aweme/v1/web/mix/detail/", "GET"),
     ("get_music_detail", ("music-1",), "/aweme/v1/web/music/detail/", "GET"),
     ("get_music_aweme", ("music-1",), "/aweme/v1/web/music/aweme/", "GET"),
@@ -1044,6 +1038,26 @@ async def test_methods_outside_bridge_whitelist_use_aiohttp():
     await client.get_following_page("sec-1")
     assert bridge.calls == []
     await client.close()
+
+
+async def test_user_info_via_page_goes_through_the_bridge_only():
+    """直连资料接口被回空 200 时的第二条路;没有页面通道(CLI)就没有这条路。"""
+    user = {"sec_uid": "sec-1", "nickname": "作者"}
+    bridge = _FakeBridge(_BridgeResult(200, {"status_code": 0, "user": user}))
+
+    async def _must_not_run(*_a, **_k):
+        raise AssertionError("second channel must not fall back to aiohttp")
+
+    for client, expected in (
+        (DouyinAPIClient({"msToken": "t"}, page_bridge=bridge), user),
+        (DouyinAPIClient({"msToken": "t"}), None),
+    ):
+        client._request_json = _must_not_run
+        assert await client.get_user_info_via_page("sec-1") == expected
+        await client.close()
+
+    assert [call["path"] for call in bridge.calls] == ["/aweme/v1/web/user/profile/other/"]
+    assert bridge.calls[0]["params"]["sec_user_id"] == "sec-1"
 
 
 async def test_gated_fallback_keeps_suppress_error_for_video_detail():
@@ -1119,6 +1133,18 @@ async def test_bridge_non_json_200_logs_warning_and_returns_empty(caplog, monkey
     assert page["raw"] == {}
     assert page["items"] == []
     assert "Non-JSON 200 response via page bridge" in caplog.text
+    await client.close()
+
+
+async def test_bridge_json_response_is_not_logged_as_zero_bytes(caplog, monkeypatch):
+    """页面通道交回的是解析好的 JSON,没有原始长度;写成 0 会被看成「空响应」。"""
+    monkeypatch.setattr(logging.getLogger("APIClient"), "propagate", True)
+    bridge = _FakeBridge(_BridgeResult(200, {"status_code": 0, "aweme_list": None}))
+    client = DouyinAPIClient({"msToken": "t"}, page_bridge=bridge)
+    with caplog.at_level("INFO", logger="APIClient"):
+        await client.get_user_post("sec-1")
+    line = next(r.getMessage() for r in caplog.records if "http=200" in r.getMessage())
+    assert " bytes=- " in line
     await client.close()
 
 
